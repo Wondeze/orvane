@@ -1,166 +1,84 @@
-// This service worker is required to expose an exported Godot project as a
-// Progressive Web App. It provides an offline fallback page telling the user
-// that they need an Internet connection to run the project if desired.
-// Incrementing CACHE_VERSION will kick off the install event and force
-// previously cached resources to be updated from the network.
-/** @type {string} */
-const CACHE_VERSION = '1797257588|1406900';
-/** @type {string} */
-const CACHE_PREFIX = 'orvane-sw-cache-';
-const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
-/** @type {string} */
-const OFFLINE_URL = 'index.offline.html';
-/** @type {boolean} */
-const ENSURE_CROSSORIGIN_ISOLATION_HEADERS = false;
-// Files that will be cached on load.
-/** @type {string[]} */
-const CACHED_FILES = ["index.html","index.js","index.offline.html","index.icon.png","index.apple-touch-icon.png","index.audio.worklet.js","index.audio.position.worklet.js"];
-// Files that we might not want the user to preload, and will only be cached on first load.
-/** @type {string[]} */
-const CACHEABLE_FILES = ["index.wasm","index.pck"];
-const FULL_CACHE = CACHED_FILES.concat(CACHEABLE_FILES);
+// Mode hors connexion et mises a jour. A chaque lancement, versions.json (tout petit) dit si un fichier a change :
+// seuls les fichiers nouveaux sont telecharges, les autres viennent du telephone. Sans reseau, tout vient du telephone.
+const CACHE = 'orvane-2';
+const BASE = self.registration.scope;
+const LISTE = BASE + 'versions.json';
+let versions = null;
 
-self.addEventListener('install', (event) => {
-	event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(CACHED_FILES)));
-});
+async function lireVersions() {
+	const cache = await caches.open(CACHE);
+	const stop = new AbortController();
+	const minuteur = setTimeout(() => stop.abort(), 4000);
+	try {
+		const r = await fetch(LISTE + '?t=' + Date.now(), { cache: 'no-store', signal: stop.signal });
+		if (!r.ok) throw new Error(r.status);
+		const v = await r.clone().json();
+		await cache.put(LISTE, r);
+		return v;
+	} catch (e) {
+		const r = await cache.match(LISTE);
+		return r ? r.json() : {};
+	} finally {
+		clearTimeout(minuteur);
+	}
+}
 
-self.addEventListener('activate', (event) => {
-	event.waitUntil(caches.keys().then(
-		function (keys) {
-			// Remove old caches.
-			return Promise.all(keys.filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME).map((key) => caches.delete(key)));
-		}
-	).then(function () {
-		// Enable navigation preload if available.
-		return ('navigationPreload' in self.registration) ? self.registration.navigationPreload.enable() : Promise.resolve();
+const cle = (nom, h) => BASE + nom + '?h=' + h;
+
+async function ranger(cache, nom, h, reponse) {
+	await cache.put(cle(nom, h), reponse);
+	for (const k of await cache.keys()) {
+		if (k.url.startsWith(BASE + nom + '?h=') && k.url !== cle(nom, h)) await cache.delete(k);
+	}
+}
+
+async function empreinte(tampon) {
+	const d = new Uint8Array(await crypto.subtle.digest('SHA-256', tampon));
+	return Array.from(d, (x) => x.toString(16).padStart(2, '0')).join('').slice(0, 16);
+}
+
+// Premiere visite : garde ce que la page vient de charger, apres verification, pour jouer hors connexion.
+async function toutGarder() {
+	const cache = await caches.open(CACHE);
+	const v = await lireVersions();
+	await Promise.all(Object.entries(v).map(async ([nom, h]) => {
+		if (await cache.match(cle(nom, h))) return;
+		let r = await fetch(BASE + nom);
+		if (!r.ok || await empreinte(await r.clone().arrayBuffer()) !== h) r = await fetch(cle(nom, h), { cache: 'no-store' });
+		if (r.ok) await ranger(cache, nom, h, r);
 	}));
-});
-
-/**
- * Ensures that the response has the correct COEP/COOP headers
- * @param {Response} response
- * @returns {Response}
- */
-function ensureCrossOriginIsolationHeaders(response) {
-	if (response.headers.get('Cross-Origin-Embedder-Policy') === 'require-corp'
-		&& response.headers.get('Cross-Origin-Opener-Policy') === 'same-origin') {
-		return response;
-	}
-
-	const crossOriginIsolatedHeaders = new Headers(response.headers);
-	crossOriginIsolatedHeaders.set('Cross-Origin-Embedder-Policy', 'require-corp');
-	crossOriginIsolatedHeaders.set('Cross-Origin-Opener-Policy', 'same-origin');
-	const newResponse = new Response(response.body, {
-		status: response.status,
-		statusText: response.statusText,
-		headers: crossOriginIsolatedHeaders,
-	});
-
-	return newResponse;
 }
 
-/**
- * Calls fetch and cache the result if it is cacheable
- * @param {FetchEvent} event
- * @param {Cache} cache
- * @param {boolean} isCacheable
- * @returns {Response}
- */
-async function fetchAndCache(event, cache, isCacheable) {
-	// Use the preloaded response, if it's there
-	/** @type { Response } */
-	let response = await event.preloadResponse;
-	if (response == null) {
-		// Or, go over network.
-		response = await self.fetch(event.request);
-	}
-
-	if (ENSURE_CROSSORIGIN_ISOLATION_HEADERS) {
-		response = ensureCrossOriginIsolationHeaders(response);
-	}
-
-	if (isCacheable) {
-		// And update the cache
-		cache.put(event.request, response.clone());
-	}
-
-	return response;
-}
-
-self.addEventListener(
-	'fetch',
-	/**
-	 * Triggered on fetch
-	 * @param {FetchEvent} event
-	 */
-	(event) => {
-		const isNavigate = event.request.mode === 'navigate';
-		const url = event.request.url || '';
-		const referrer = event.request.referrer || '';
-		const base = referrer.slice(0, referrer.lastIndexOf('/') + 1);
-		const local = url.startsWith(base) ? url.replace(base, '') : '';
-		const isCacheable = FULL_CACHE.some((v) => v === local) || (base === referrer && base.endsWith(CACHED_FILES[0]));
-		if (isNavigate || isCacheable) {
-			event.respondWith((async () => {
-				// Try to use cache first
-				const cache = await caches.open(CACHE_NAME);
-				if (isNavigate) {
-					// Check if we have full cache during HTML page request.
-					/** @type {Response[]} */
-					const fullCache = await Promise.all(FULL_CACHE.map((name) => cache.match(name)));
-					const missing = fullCache.some((v) => v === undefined);
-					if (missing) {
-						try {
-							// Try network if some cached file is missing (so we can display offline page in case).
-							const response = await fetchAndCache(event, cache, isCacheable);
-							return response;
-						} catch (e) {
-							// And return the hopefully always cached offline page in case of network failure.
-							console.error('Network error: ', e); // eslint-disable-line no-console
-							return caches.match(OFFLINE_URL);
-						}
-					}
-				}
-				let cached = await cache.match(event.request);
-				if (cached != null) {
-					if (ENSURE_CROSSORIGIN_ISOLATION_HEADERS) {
-						cached = ensureCrossOriginIsolationHeaders(cached);
-					}
-					return cached;
-				}
-				// Try network if don't have it in cache.
-				const response = await fetchAndCache(event, cache, isCacheable);
-				return response;
-			})());
-		} else if (ENSURE_CROSSORIGIN_ISOLATION_HEADERS) {
-			event.respondWith((async () => {
-				let response = await fetch(event.request);
-				response = ensureCrossOriginIsolationHeaders(response);
-				return response;
-			})());
-		}
-	}
-);
-
-self.addEventListener('message', (event) => {
-	// No cross origin
-	if (event.origin !== self.origin) {
-		return;
-	}
-	const id = event.source.id || '';
-	const msg = event.data || '';
-	// Ensure it's one of our clients.
-	self.clients.get(id).then(function (client) {
-		if (!client) {
-			return; // Not a valid client.
-		}
-		if (msg === 'claim') {
-			self.skipWaiting().then(() => self.clients.claim());
-		} else if (msg === 'clear') {
-			caches.delete(CACHE_NAME);
-		} else if (msg === 'update') {
-			self.skipWaiting().then(() => self.clients.claim()).then(() => self.clients.matchAll()).then((all) => all.forEach((c) => c.navigate(c.url)));
-		}
-	});
+self.addEventListener('install', (e) => {
+	self.skipWaiting();
+	e.waitUntil(toutGarder().catch(() => {}));
 });
 
+self.addEventListener('activate', (e) => {
+	e.waitUntil(caches.keys().then((l) => Promise.all(l.filter((k) => k.startsWith('orvane-') && k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+});
+
+async function servir(e, nom) {
+	if (e.request.mode === 'navigate' || !versions) versions = lireVersions();
+	const h = (await versions)[nom];
+	if (!h) return fetch(e.request);
+	const cache = await caches.open(CACHE);
+	const garde = await cache.match(cle(nom, h));
+	if (garde) return garde;
+	try {
+		const r = await fetch(cle(nom, h), { cache: 'no-store' });
+		if (!r.ok) throw new Error(r.status);
+		e.waitUntil(ranger(cache, nom, h, r.clone()));
+		return r;
+	} catch (err) {
+		const ancien = (await cache.keys()).find((k) => k.url.startsWith(BASE + nom + '?h='));
+		if (ancien) return cache.match(ancien);
+		return (nom === 'index.html' && await cache.match(cle('index.offline.html', (await versions)['index.offline.html']))) || Response.error();
+	}
+}
+
+self.addEventListener('fetch', (e) => {
+	const url = e.request.url.split(/[?#]/)[0];
+	if (e.request.method !== 'GET' || !url.startsWith(BASE)) return;
+	e.respondWith(servir(e, url.slice(BASE.length) || 'index.html'));
+});
